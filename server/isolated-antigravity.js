@@ -4,18 +4,38 @@ import { runAgy, agyBilling, agyLaunchSpec, agyVersion, isolationSupport, CHAT_A
 import { listGeminiModels, resolveGeminiModel, geminiCatalog } from './subscriptions-reference/gemini/models.js';
 import { foldConversationForAgy } from './subscriptions-reference/gemini/prompt.js';
 import { splitConversation } from './subscriptions-reference/common/messages.js';
+import { runAgyAcp } from './acp-antigravity.js';
 import { CompletionWriter } from './subscriptions-reference/common/completion.js';
 import { toOpenAiUsage } from './subscriptions-reference/common/sse.js';
 
-function upstreamMessages(messages) {
-    return (messages || []).map(message => {
-        if (!message.images?.length) return message;
-        const content = Array.isArray(message.content) ? [...message.content] : [{ type: 'text', text: message.content || '' }];
-        for (const image of message.images) {
-            content.push({ type: 'image_url', image_url: { url: `data:${image.mediaType};base64,${image.data}` } });
-        }
-        return { ...message, content };
+// Pictures become numbered labels in the folded text ("[Image 2]") and travel as ACP image
+// blocks under the same labels, so the model can tell which message showed which picture.
+export function labelImages(messages) {
+    const images = [];
+    const labelled = (messages || []).map(message => {
+        if (!message?.images?.length) return message;
+        const labels = message.images.map(image => {
+            images.push({ n: images.length + 1, mediaType: image.mediaType, data: image.data });
+            return `[Image ${images.length}]`;
+        }).join(' ');
+        const { images: _dropped, ...rest } = message;
+        if (Array.isArray(message.content)) return { ...rest, content: [...message.content, { type: 'text', text: labels }] };
+        const text = String(message.content ?? '');
+        return { ...rest, content: text ? `${text}\n${labels}` : labels };
     });
+    return { messages: labelled, images };
+}
+
+/** ACP content blocks: the folded prompt, then each picture still referenced in the text, under its label. */
+export function acpBlocks(prompt, agentSections, images) {
+    const text = [prompt, ...(agentSections || []).map(s => s?.content || '')].join('\n');
+    const blocks = [{ type: 'text', text: prompt }];
+    for (const image of images) {
+        // a label folded away with dropped history takes its picture with it
+        if (!text.includes(`[Image ${image.n}]`)) continue;
+        blocks.push({ type: 'text', text: `[Image ${image.n}]` }, { type: 'image', mimeType: image.mediaType, data: image.data });
+    }
+    return blocks;
 }
 
 function sigmaError(error, LlmError) {
@@ -31,11 +51,8 @@ export async function* streamIsolatedAgy(profile, request, signal, LlmError) {
     if (agyBilling().subscriptionBlocked) {
         throw new LlmError('bad_request', 'Antigravity settings select API-key billing. Configure the CLI for Google sign-in to use this subscription connection.', { status: 400, retryable: false });
     }
-    const messages = upstreamMessages(request.messages);
-    const { currentMessage, prefill } = splitConversation(messages);
-    if (Array.isArray(currentMessage?.content) && currentMessage.content.some(part => part.type === 'image_url')) {
-        throw new LlmError('bad_request', 'Antigravity CLI headless input is text-only. Use a Sigma API connection for current-turn images.', { status: 400, retryable: false });
-    }
+    const { messages, images } = labelImages(request.messages);
+    const { prefill } = splitConversation(messages);
     let model;
     try {
         model = resolveGeminiModel(request.model || profile.model || 'claude-sonnet-5-5-medium', request.params?.reasoning?.effort, geminiCatalog());
@@ -43,6 +60,10 @@ export async function* streamIsolatedAgy(profile, request, signal, LlmError) {
         throw sigmaError(error, LlmError);
     }
     const folded = foldConversationForAgy(messages);
+    // `agy --print` reads text only; a turn with pictures goes through `agy acp` with the same isolated agent.
+    const runTurn = images.length
+        ? args => runAgyAcp({ ...args, blocks: acpBlocks(folded.prompt, folded.agentSections, images) })
+        : runAgy;
     const events = [];
     let notify;
     const push = event => { events.push(event); notify?.(); };
@@ -71,7 +92,7 @@ export async function* streamIsolatedAgy(profile, request, signal, LlmError) {
     };
     const writer = new CompletionWriter({ res: response, stream: true, model: model.agyModel, stops: request.params?.stop || [] });
     if (prefill) writer.setPrefill(prefill);
-    const operation = runAgy({
+    const operation = runTurn({
         prompt: folded.prompt, agentSections: folded.agentSections,
         model: model.agyModel, effort: model.agyEffort, allowApiKey: false,
         signal: controller.signal,
@@ -118,6 +139,5 @@ export async function isolatedAgyStatus() {
         subscriptionReady: binary && !billing.subscriptionBlocked && isolation.ok !== false ? null : false,
         billing: billing.billing, isolation: { agent: CHAT_AGENT_NAME, ...isolation },
         message: billing.subscriptionBlocked ? 'CLI settings select API-key billing.' : 'Google sign-in is checked by the CLI on the next generation.',
-        pools: ['Gemini Flash / Pro', 'Claude / GPT', 'Gemini 4 Argon'].map(name => ({ name, available: false, remainingPct: null, resetTime: null })),
     };
 }
