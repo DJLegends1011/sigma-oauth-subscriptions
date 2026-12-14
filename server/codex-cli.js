@@ -5,7 +5,7 @@
 import { spawn, execFileSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { EventEmitter } from 'node:events';
-import { existsSync, readFileSync, mkdirSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import { join, delimiter } from 'node:path';
 import { windowsBinCandidates } from './win-bin.js';
 import { homedir, tmpdir } from 'node:os';
@@ -65,6 +65,30 @@ function isNodeScript(filePath) {
     }
 }
 
+// The Linux musl CLI looks in /etc. A plain Termux Node process sees Android's
+// /etc, while a shell already running under proot can have both files mapped.
+export function termuxCodexLaunch(bin, prefix = process.env.PREFIX, stat = statSync) {
+    if (prefix !== '/data/data/com.termux/files/usr' || bin.path !== join(prefix, 'bin/codex')) return bin;
+    const proot = join(prefix, 'bin/proot');
+    const bindings = [];
+    try {
+        stat(proot);
+        for (const [source, target] of [
+            [join(prefix, 'etc/resolv.conf'), '/etc/resolv.conf'],
+            [join(prefix, 'etc/tls/cert.pem'), '/etc/ssl/certs/ca-certificates.crt'],
+        ]) {
+            const src = stat(source);
+            const dst = stat(target, { throwIfNoEntry: false });
+            if (dst && src.dev === dst.dev && src.ino === dst.ino) continue;
+            bindings.push('-b', source + ':' + target);
+        }
+    } catch {
+        return bin;
+    }
+    if (!bindings.length) return bin;
+    return { ...bin, command: proot, args: [...bindings, bin.command, ...bin.args] };
+}
+
 export function resolveCodexBinary() {
     const h = homedir();
     const candidates = [
@@ -86,9 +110,9 @@ export function resolveCodexBinary() {
             if (isNodeScript(c)) {
                 let target = c;
                 try { target = realpathSync(c); } catch { /* keep c */ }
-                return { command: process.execPath, args: [target], path: c };
+                return termuxCodexLaunch({ command: process.execPath, args: [target], path: c });
             }
-            return { command: c, args: [], path: c };
+            return termuxCodexLaunch({ command: c, args: [], path: c });
         }
     }
     return null;
@@ -530,7 +554,48 @@ function classifyCodexTurnError(error, LlmError) {
     return new LlmError('upstream', `${base}${details}`.slice(0, 600), { status: 502, retryable: false });
 }
 
+// Startup is shared. Stop waiting for this caller without killing other chats.
+export async function waitForCodex(promise, signal) {
+    if (!signal) return promise;
+    let cancel;
+    const aborted = new Promise((_, reject) => {
+        cancel = () => reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+        signal.addEventListener('abort', cancel, { once: true });
+        if (signal.aborted) cancel();
+    });
+    try {
+        return await Promise.race([promise, aborted]);
+    } finally {
+        signal.removeEventListener('abort', cancel);
+    }
+}
+
 export async function* streamCodexCli(profile, req, settings, signal, LlmError) {
+    yield* withRoutingRetry(() => runCodexTurn(profile, req, settings, signal, LlmError), signal);
+}
+
+export async function* withRoutingRetry(startTurn, signal) {
+    let emitted = false;
+    for (let attempt = 0; ; attempt++) {
+        signal?.throwIfAborted();
+        try {
+            for await (const part of startTurn()) {
+                signal?.throwIfAborted();
+                emitted = true;
+                yield part;
+            }
+            signal?.throwIfAborted();
+            return;
+        } catch (err) {
+            signal?.throwIfAborted();
+            if (emitted || attempt || !/workspace routing discovery failed/i.test(err?.message)) throw err;
+            // Retry in a fresh ephemeral thread, within the original Sigma deadline.
+            await waitForCodex(new Promise(resolve => setTimeout(resolve, 500)), signal);
+        }
+    }
+}
+
+async function* runCodexTurn(profile, req, settings, signal, LlmError) {
     if (!resolveCodexBinary()) {
         throw new LlmError('auth', 'Codex CLI (`codex`) was not found on this device. Install `@openai/codex` and run `codex login`.', {
             status: 400,
@@ -541,7 +606,7 @@ export async function* streamCodexCli(profile, req, settings, signal, LlmError) 
     await discoverCodexModels({ live: false });
     let server;
     try {
-        server = await getAppServer();
+        server = await waitForCodex(getAppServer(), signal);
     } catch (err) {
         throw new LlmError('upstream', err instanceof Error ? err.message : String(err), { status: 502, retryable: false });
     }
@@ -567,7 +632,8 @@ export async function* streamCodexCli(profile, req, settings, signal, LlmError) 
     const verbosity = ['low', 'medium', 'high'].includes(verbosityPref) ? verbosityPref : 'medium';
     const stops = Array.isArray(req.params?.stop) ? req.params.stop.filter(s => typeof s === 'string' && s.length > 0) : [];
 
-    const started = await server.request('thread/start', {
+    signal?.throwIfAborted();
+    const starting = server.request('thread/start', {
         model,
         cwd: getSafeCwd(),
         ephemeral: true,
@@ -580,6 +646,12 @@ export async function* streamCodexCli(profile, req, settings, signal, LlmError) 
         modelProvider: 'openai',
     }, 60000);
 
+    const started = await waitForCodex(starting, signal).catch(err => {
+        if (signal?.aborted) starting.then(({ thread }) => {
+            if (thread?.id) return server.request('thread/unsubscribe', { threadId: thread.id }, 5000);
+        }).catch(() => {});
+        throw err;
+    });
     const threadId = started?.thread?.id;
     if (!threadId) {
         throw new LlmError('upstream', 'Codex app-server did not return a thread id', { status: 502, retryable: false });
@@ -714,13 +786,18 @@ export async function* streamCodexCli(profile, req, settings, signal, LlmError) 
     let hitStop = false;
 
     try {
-        const turn = await server.request('turn/start', {
+        signal?.throwIfAborted();
+        const pendingTurn = server.request('turn/start', {
             threadId,
             input,
             ...(effort ? { effort } : {}),
             summary,
         }, 60000);
-        if (!turnId && turn?.turn?.id) turnId = turn.turn.id;
+        pendingTurn.then(turn => {
+            if (!turnId && turn?.turn?.id) turnId = turn.turn.id;
+            if (signal?.aborted) sendInterrupt();
+        }).catch(() => {});
+        await waitForCodex(pendingTurn, signal);
 
         while (!signal?.aborted) {
             while (queue.length > 0) {
@@ -762,7 +839,7 @@ export async function* streamCodexCli(profile, req, settings, signal, LlmError) 
         releaseThread();
     }
 
-    if (signal?.aborted) return;
+    signal?.throwIfAborted();
     if (turnError && !hitStop) throw turnError;
 
     yield { done: { finishReason: 'stop', ...(usage ? { usage } : {}) } };

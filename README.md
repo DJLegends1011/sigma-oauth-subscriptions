@@ -41,6 +41,7 @@ Zero npm dependencies are required — the extension talks directly to your inst
 ### Option B: Prerequisites on the Host (Termux / Linux / macOS / Windows)
 - **Claude Code CLI**: Install `@anthropic-ai/claude-code` and log in once via `claude auth login`.
 - **Codex CLI**: Install `@openai/codex` and log in once via `codex login`.
+  On Termux, install `proot` with `pkg install proot` and restart Sigma. The standard Termux Codex launcher uses it to map the DNS configuration and CA certificate bundle into the Linux paths Codex expects. To verify the setup, run both Test and the two-picture Check in the running Sigma connection editor.
 - **Antigravity CLI**: Install `agy` and log in once via `agy`.
 - In Project Σ, go to **Settings > AI**, create a connection with Kind **Claude Subscription (Claude Code CLI)**, **ChatGPT / Codex Subscription (Codex CLI)**, or **Antigravity Subscription (Antigravity CLI)**, leave Base URL and API Key blank, and click **Fetch Models**.
 
