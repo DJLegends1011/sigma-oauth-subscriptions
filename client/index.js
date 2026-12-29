@@ -115,6 +115,7 @@ export default {
                         ctx.settings.set(input.dataset.oauthBool, Boolean(input.checked));
                     });
                 }
+                for (const select of el.querySelectorAll('select')) ctx.CoreAPI.initCustomSelect?.(select);
                 const refreshBtn = el.querySelector('[data-oauth-refresh]');
                 if (refreshBtn) {
                     refreshBtn.addEventListener('click', () => {
