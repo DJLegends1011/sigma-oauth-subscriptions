@@ -83,7 +83,7 @@ export default {
                     </div>
                     <div class="settings-row">
                         <label for="oauth-codex-summary">Codex: Reasoning summary</label>
-                        <select id="oauth-codex-summary" class="glass-input" data-oauth-set="codexReasoningSummary">
+                        <select id="oauth-codex-summary" class="cl-select-fluid" data-oauth-set="codexReasoningSummary">
                             <option value="auto"${codexReasoningSummary === 'auto' ? ' selected' : ''}>Auto</option>
                             <option value="concise"${codexReasoningSummary === 'concise' ? ' selected' : ''}>Concise</option>
                             <option value="detailed"${codexReasoningSummary === 'detailed' ? ' selected' : ''}>Detailed</option>
@@ -93,7 +93,7 @@ export default {
                     </div>
                     <div class="settings-row">
                         <label for="oauth-codex-verbosity">Codex: Reply verbosity</label>
-                        <select id="oauth-codex-verbosity" class="glass-input" data-oauth-set="codexVerbosity">
+                        <select id="oauth-codex-verbosity" class="cl-select-fluid" data-oauth-set="codexVerbosity">
                             <option value="low"${codexVerbosity === 'low' ? ' selected' : ''}>Low (terse)</option>
                             <option value="medium"${codexVerbosity === 'medium' ? ' selected' : ''}>Medium (balanced for roleplay — default)</option>
                             <option value="high"${codexVerbosity === 'high' ? ' selected' : ''}>High (expressive / descriptive)</option>
